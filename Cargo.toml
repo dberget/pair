@@ -1,15 +1,16 @@
 [package]
 name = "pair"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Let a Claude Code pane and a Codex pane message each other"
+description = "Let two coding agents on one computer message each other"
 publish = false
 
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1.2.3"
 
 [profile.release]
 lto = true

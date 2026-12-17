@@ -1,9 +1,12 @@
 //! What a pair keeps on disk, in `~/.local/state/pair/<id>/`:
 //!
-//! - `meta.json`  who is in it and the message count; change it only in `update`
-//! - `log.jsonl`  the conversation
-//! - `inbox`      lines for Claude Code; `cursor` is how many bytes it has read
-//! - `heartbeat`  touched while `pair listen` runs
+//! - `meta.json`    who is in it and the message count; change it only in `update`
+//! - `log.jsonl`    the conversation
+//! - `inbox-N`      lines for member N, unless messages are pushed to it;
+//!   `cursor-N` is how many bytes it has read
+//! - `heartbeat-N`  touched while member N runs `pair listen`
+//!
+//! Member 1 started the pair, member 2 joined it.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -16,15 +19,26 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 #[derive(Serialize, Deserialize, Clone)]
+pub struct Member {
+    pub agent: String,
+    pub name: String,
+    pub session: String,
+    pub terminal: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Meta {
     pub id: String,
     pub created: f64,
     pub cwd: String,
     pub task: String,
-    pub claude_session: Option<String>,
-    pub claude_block: Option<String>,
-    pub codex_thread: Option<String>,
-    pub codex_block: Option<String>,
+    pub members: Vec<Member>,
+    /// The Rex pane opened for member 2.
+    #[serde(default)]
+    pub pane: Option<String>,
+    /// The starter is waiting to hear that someone joined.
+    #[serde(default)]
+    pub awaited: bool,
     pub sent: i64,
     pub limit: i64,
     pub ended: bool,
@@ -70,20 +84,28 @@ pub fn registry_lock() -> Result<File> {
     lock(&root.join("lock"))
 }
 
-pub fn all() -> Result<Vec<Meta>> {
+/// Pairs that have not ended.
+pub fn open_pairs() -> Result<Vec<(Pair, Meta)>> {
     let root = root()?;
     let entries = match fs::read_dir(&root) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         r => at(&root, r)?,
     };
-    let mut metas = vec![];
+    let mut pairs = vec![];
     for e in entries {
-        let path = at(&root, e)?.path().join("meta.json");
-        if path.is_file() {
-            metas.push(parse(&path, &at(&path, fs::read(&path))?)?);
+        let dir = at(&root, e)?.path();
+        let path = dir.join("meta.json");
+        if !path.is_file() {
+            continue;
+        }
+        // Pairs from before 0.3 have another shape. Only `pair log` opens those.
+        if let Ok(m) = parse::<Meta>(&path, &at(&path, fs::read(&path))?)
+            && !m.ended
+        {
+            pairs.push((Pair { id: m.id.clone(), dir }, m));
         }
     }
-    Ok(metas)
+    Ok(pairs)
 }
 
 pub fn new_id() -> Result<String> {
@@ -123,10 +145,10 @@ impl Pair {
     }
 
     /// Call with the registry lock held, which also makes the root folder.
-    pub fn create(meta: Meta) -> Result<Pair> {
+    pub fn create(meta: &Meta) -> Result<Pair> {
         let p = Pair { dir: root()?.join(&meta.id), id: meta.id.clone() };
         at(&p.dir, DirBuilder::new().mode(0o700).create(&p.dir))?;
-        p.write_meta(&meta)?;
+        p.write_meta(meta)?;
         Ok(p)
     }
 
@@ -151,7 +173,7 @@ impl Pair {
         Ok(out)
     }
 
-    pub fn append(&self, file: &str, entry: &Entry) -> Result {
+    fn append(&self, file: &str, entry: &Entry) -> Result {
         let path = self.dir.join(file);
         let mut line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         line.push('\n');
@@ -159,16 +181,24 @@ impl Pair {
         at(&path, f.and_then(|mut f| f.write_all(line.as_bytes())))
     }
 
+    pub fn log(&self, entry: &Entry) -> Result {
+        self.append("log.jsonl", entry)
+    }
+
     pub fn messages(&self) -> Result<Vec<Entry>> {
         let path = self.dir.join("log.jsonl");
-        let data = read_or_empty(&path)?;
-        lines(&path, &data)
+        lines(&path, &read_or_empty(&path)?)
+    }
+
+    pub fn inbox(&self, member: usize, entry: &Entry) -> Result {
+        self.append(&format!("inbox-{member}"), entry)
     }
 
     /// New inbox entries, and the position to `mark_read` once they are shown.
     /// A line still being written is left for next time.
-    pub fn unread(&self) -> Result<(Vec<Entry>, Option<usize>)> {
-        let (inbox, cursor) = (self.dir.join("inbox"), self.dir.join("cursor"));
+    pub fn unread(&self, member: usize) -> Result<(Vec<Entry>, Option<usize>)> {
+        let inbox = self.dir.join(format!("inbox-{member}"));
+        let cursor = self.dir.join(format!("cursor-{member}"));
         let pos = match read_or_empty(&cursor)? {
             c if c.is_empty() => 0,
             c => String::from_utf8_lossy(&c)
@@ -184,13 +214,13 @@ impl Pair {
         }
     }
 
-    pub fn mark_read(&self, pos: usize) -> Result {
-        let path = self.dir.join("cursor");
+    pub fn mark_read(&self, member: usize, pos: usize) -> Result {
+        let path = self.dir.join(format!("cursor-{member}"));
         at(&path, fs::write(&path, pos.to_string()))
     }
 
-    pub fn listen_lock(&self) -> Result<File> {
-        let path = self.dir.join("listen.lock");
+    pub fn listen_lock(&self, member: usize) -> Result<File> {
+        let path = self.dir.join(format!("listen-{member}.lock"));
         let f = at(&path, File::create(&path))?;
         match f.try_lock() {
             Ok(()) => Ok(f),
@@ -199,13 +229,17 @@ impl Pair {
         }
     }
 
-    pub fn beat(&self) -> Result {
-        let path = self.dir.join("heartbeat");
+    pub fn beat(&self, member: usize) -> Result {
+        let path = self.dir.join(format!("heartbeat-{member}"));
         at(&path, File::create(&path).and_then(|f| f.set_modified(SystemTime::now())))
     }
 
-    pub fn listening(&self) -> bool {
-        fs::metadata(self.dir.join("heartbeat"))
+    pub fn stop_beat(&self, member: usize) {
+        let _ = fs::remove_file(self.dir.join(format!("heartbeat-{member}")));
+    }
+
+    pub fn listening(&self, member: usize) -> bool {
+        fs::metadata(self.dir.join(format!("heartbeat-{member}")))
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(5))
     }

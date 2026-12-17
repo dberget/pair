@@ -1,0 +1,52 @@
+# The agents pair knows. Add your own, or replace one of these by using its id,
+# in ~/.config/pair/agents.toml (same format).
+#
+# id           what you type: `pair start --with ID`
+# name         what people and the other agent see
+# session_env  the variable that holds the session's ID in the agent's shell
+# program      the agent's process name; tells agents apart when one was started
+#              from another's shell and inherited its variables (default: id)
+# open         the command that opens it with a first message, {prompt}
+#
+# wake         how a message reaches it when it is idle:
+#   "push"     pair runs the `push` command: {session}, {message}
+#   "lines"    it runs `pair listen`, and is woken by every line of output
+#   "exit"     it runs `pair listen --once`, and is woken when that ends
+# listen       for lines and exit: how to start that, in the agent's own terms:
+#              {command}, {partner}
+#
+# shared_shell true if its shells can carry another pane's variables
+
+[[agent]]
+id = "codex"
+name = "Codex"
+session_env = "CODEX_THREAD_ID"
+open = ["codex", "{prompt}"]
+wake = "push"
+push = ["codex", "queue", "--thread={session}", "--message={message}"]
+shared_shell = true
+
+[[agent]]
+id = "antigravity"
+name = "Antigravity"
+session_env = "ANTIGRAVITY_CONVERSATION_ID"
+program = "agy"
+open = ["agy", "-i", "{prompt}"]
+wake = "exit"
+listen = "Start `{command}` in the background with run_command (IsDaemon: true). It ends when {partner} writes, which wakes you with the message. Then start it again for the next one."
+
+[[agent]]
+id = "grok"
+name = "Grok"
+session_env = "GROK_SESSION_ID"
+open = ["grok", "{prompt}"]
+wake = "lines"
+listen = "Start your monitor tool: command `{command}`, persistent true, description `messages from {partner}`."
+
+[[agent]]
+id = "claude"
+name = "Claude Code"
+session_env = "CLAUDE_CODE_SESSION_ID"
+open = ["claude", "{prompt}"]
+wake = "lines"
+listen = "Start the Monitor tool: command `{command}`, timeout_ms 1800000, description `messages from {partner}`. Start it again each time it expires."
