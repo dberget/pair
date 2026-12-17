@@ -1,8 +1,10 @@
 //! What a pair keeps on disk, in `~/.local/state/pair/<id>/`:
 //!
-//! - `meta.json`    who is in it and the message count; change it only in `update`
+//! - `meta.json`    who is in it and the message count; change it only in
+//!   `update` or `record`
 //! - `log.jsonl`    the conversation; each line says which member it is for, and
-//!   is written only under the pair's lock, so lines never mix
+//!   is written only under the pair's lock, so lines never mix. A line a
+//!   failed write left without its end is cut off before the next one
 //! - `cursor-N`     how many bytes of the log member N has read
 //! - `heartbeat-N`  touched while member N runs `pair listen`
 //!
@@ -10,7 +12,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -233,11 +235,20 @@ impl Pair {
     /// lock. Nothing is saved if `f` fails.
     pub fn record<T>(&self, f: impl FnOnce(&mut Meta) -> Result<(T, Option<Entry>)>) -> Result<T> {
         let _lock = lock(&self.dir.join("lock"))?;
-        let mut m = self.meta()?;
+        let before = self.meta()?;
+        let mut m = before.clone();
         let (out, entry) = f(&mut m)?;
+        // The meta first: after a crash between the two, a message number is
+        // skipped rather than used twice.
         self.write_meta(&m)?;
-        if let Some(e) = entry {
-            self.append(&e)?;
+        if let Some(e) = entry
+            && let Err(err) = self.append(&e)
+        {
+            // Not written, so not counted either.
+            return Err(match self.write_meta(&before) {
+                Ok(()) => err,
+                Err(undo) => format!("{err}; then {undo}"),
+            });
         }
         Ok(out)
     }
@@ -254,13 +265,32 @@ impl Pair {
         let path = self.dir.join("log.jsonl");
         let mut line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         line.push('\n');
-        let f = OpenOptions::new().append(true).create(true).open(&path);
-        at(&path, f.and_then(|mut f| f.write_all(line.as_bytes())))
+        let write = || {
+            let mut f = OpenOptions::new().read(true).append(true).create(true).open(&path)?;
+            // A write that stopped partway (a full disk, a killed process) left a
+            // line with no end, and the next one would be joined onto it. No
+            // cursor is past it, since they stop after a newline.
+            let len = f.metadata()?.len();
+            if len > 0 {
+                let mut last = [0u8];
+                f.read_exact_at(&mut last, len - 1)?;
+                if last[0] != b'\n' {
+                    let mut all = vec![0; len as usize];
+                    f.read_exact_at(&mut all, 0)?;
+                    f.set_len(all.iter().rposition(|b| *b == b'\n').map_or(0, |i| i as u64 + 1))?;
+                }
+            }
+            f.write_all(line.as_bytes())
+        };
+        at(&path, write())
     }
 
+    /// The whole log, but for a line still being written.
     pub fn messages(&self) -> Result<Vec<Entry>> {
         let path = self.dir.join("log.jsonl");
-        lines(&path, &read_or_empty(&path)?)
+        let data = read_or_empty(&path)?;
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        lines(&path, &data[..end])
     }
 
     /// Entries for `member` that it has not read, and the position to

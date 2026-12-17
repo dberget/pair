@@ -2,6 +2,7 @@
 //! `rex` that record what they were asked to do, and for `ps` and `lsof`. Set PAIR_BIN to check another build.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -518,18 +519,64 @@ fn long_messages_both_ways_at_once_stay_whole() {
 #[test]
 fn a_pair_from_an_older_layout_is_refused_not_lost() {
     let w = World::new();
-    let id = started(&w.ok(CLAUDE, &["start", "Fix", "it"]));
+    let id = w.pair(CLAUDE, GROK);
+    // Older pairs have no `format` at all.
     let meta = w.state().join(&id).join("meta.json");
-    let old = fs::read_to_string(&meta).unwrap().replace("\"format\": 1", "\"format\": 0");
-    fs::write(&meta, old).unwrap();
+    let old = fs::read_to_string(&meta).unwrap();
+    assert!(old.contains(",\n  \"format\": 1"), "{old}");
+    fs::write(&meta, old.replace(",\n  \"format\": 1", "")).unwrap();
     let refused = format!(
         "pair {id} was started by an older version of pair, and this one cannot carry its messages. \
          Run `pair end`, then start a new pair"
     );
+    w.fails(CLAUDE, &["say", "hi"], &refused);
+    w.fails(GROK, &["listen"], &refused);
     w.fails(GROK, &["join", &id], &refused);
-    w.fails(CLAUDE, &["listen"], &refused);
+    assert!(w.ok(CLAUDE, &["status"]).starts_with(&format!("pair {id} in ")));
     w.ok(CLAUDE, &["end"]);
     w.pair(CLAUDE, GROK);
+}
+
+#[test]
+fn a_half_written_line_does_not_stop_the_pair() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, GROK);
+    w.ok(GROK, &["say", "one"]);
+    let log = w.state().join(&id).join("log.jsonl");
+    let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(br#"{"n": 2, "t": "10:00:00", "from": "Gr"#).unwrap();
+    // Shown while it might still be being written, then cut off by the next one.
+    assert!(w.ok(PLAIN, &["log", "--pair", &id]).contains("\none\n"));
+    assert_eq!(w.ok(CLAUDE, &["say", "two"]), "Sent to Grok (2 of 40). Grok is not listening right now; it gets this when it next listens.\n");
+    w.ok(GROK, &["say", "three"]);
+    let log = w.ok(PLAIN, &["log", "--pair", &id]);
+    assert_eq!(log.matches("--- ").count(), 3, "{log}");
+    w.ok(CLAUDE, &["end"]);
+    let heard = w.ok(CLAUDE, &["listen", &id]);
+    assert!(heard.contains("message 1] one\n") && heard.contains("message 3] three\n"), "{heard}");
+    assert!(w.ok(GROK, &["listen", &id]).contains("message 2] two\n"));
+}
+
+#[test]
+fn what_could_not_be_written_did_not_happen() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, GROK);
+    let log = w.state().join(&id).join("log.jsonl");
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o400)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(w.run(GROK, &["say", "lost"]).code, 1);
+    }
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(w.ok(GROK, &["say", "kept"]).starts_with("Sent to Claude Code (1 of 40)."));
+
+    // A join that could not tell the starter is not saved either.
+    let id = started(&w.ok(AGY, &["start", "Fix", "it"]));
+    let log = w.state().join(&id).join("log.jsonl");
+    fs::write(&log, "").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o400)).unwrap();
+    let other = &[("CLAUDE_CODE_SESSION_ID", "claude-9"), ("REX_BLOCK", "block:z")];
+    assert_eq!(w.run(other, &["join", &id]).code, 1);
+    assert!(w.ok(AGY, &["status"]).contains("Nobody has joined yet"));
 }
 
 #[test]
