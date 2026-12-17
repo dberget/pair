@@ -153,16 +153,7 @@ wake = "exit"
 
 ## Working on pair
 
-`scripts/dev-install.sh` builds this checkout, installs it and links the skill, so edits to the skill are live. Needs Rust 1.89 or newer. `cargo test` runs the real command in a throwaway home folder.
-
-- `src/main.rs`: the commands and the text agents are shown
-- `src/agents.rs`, `src/agents.toml`: what is specific to each agent
-- `src/setup.rs`: `pair setup`
-- `src/rex.rs`: opening a pane in Rex, and finding the one this session is in
-- `src/store.rs`: the files on disk and their locks
-- `skill/pair/SKILL.md`: instructions for the agents
-
-Change the skill in the same commit as the commands it describes. To release, raise the version in `Cargo.toml`, run `cargo build`, commit, and push a tag such as `v0.4.0`; GitHub builds the programs and the installer.
+`scripts/dev-install.sh` builds this checkout and installs it (needs Rust 1.89 or newer), and `cargo test` runs the real command in throwaway home folders. [AGENTS.md](AGENTS.md) has the rest: where things are, the decisions behind them, and how to release. Coding agents read it by themselves.
 
 ## License
 
