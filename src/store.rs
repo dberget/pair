@@ -56,15 +56,40 @@ pub struct Pair {
     pub dir: PathBuf,
 }
 
-fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T> {
+pub fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn parse<'a, T: Deserialize<'a>>(path: &Path, data: &'a [u8]) -> Result<T> {
+pub fn parse<'a, T: Deserialize<'a>>(path: &Path, data: &'a [u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn root() -> Result<PathBuf> {
+/// Not from $TMPDIR: whoever runs a command can set that to anything.
+pub fn temp_folders() -> Vec<PathBuf> {
+    [Some(PathBuf::from("/tmp")), own_temp_folder()]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| fs::canonicalize(d).ok())
+        .collect()
+}
+
+/// macOS gives each user one.
+#[cfg(target_os = "macos")]
+fn own_temp_folder() -> Option<PathBuf> {
+    let mut buf = [0u8; 1024];
+    // SAFETY: confstr writes at most `len` bytes, ending in a zero, to `buf`.
+    let n = unsafe {
+        libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len())
+    };
+    (1..=buf.len()).contains(&n).then(|| String::from_utf8_lossy(&buf[..n - 1]).into_owned().into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn own_temp_folder() -> Option<PathBuf> {
+    None
+}
+
+pub fn root() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(Path::new(&home).join(".local/state/pair"))
 }
@@ -76,12 +101,17 @@ fn lock(path: &Path) -> Result<File> {
     Ok(f)
 }
 
-/// Held for the life of the process: one start or join at a time.
-pub fn registry_lock() -> Result<File> {
+/// The state folder, made if this is the first time.
+pub fn make_root() -> Result<PathBuf> {
     let root = root()?;
     at(&root, fs::create_dir_all(&root))?;
     at(&root, fs::set_permissions(&root, Permissions::from_mode(0o700)))?;
-    lock(&root.join("lock"))
+    Ok(root)
+}
+
+/// Held for the life of the process: one start or join at a time.
+pub fn registry_lock() -> Result<File> {
+    lock(&make_root()?.join("lock"))
 }
 
 /// Pairs that have not ended.
@@ -121,7 +151,7 @@ pub fn now() -> f64 {
 
 /// Local wall-clock time, HH:MM:SS.
 pub fn clock() -> String {
-    let secs = now() as libc::time_t;
+    let secs = now() as _;
     // SAFETY: both pointers are to live locals, and all-zero is a valid `tm`.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();

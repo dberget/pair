@@ -29,7 +29,7 @@ impl World {
     fn new() -> World {
         static N: AtomicU32 = AtomicU32::new(0);
         let name = format!("pair-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let home = std::env::temp_dir().join(name);
+        let home = Path::new("/tmp").join(name);
         fs::create_dir_all(home.join("bin")).unwrap();
         let w = World { home };
         w.script("codex", r#"[ -e "$HOME/codex-fails" ] && { echo "no such thread" >&2; exit 1; }
@@ -70,8 +70,7 @@ echo '{"block_ids":["block:new"]}'"#);
     }
 
     fn command(&self, who: &[(&str, &str)], args: &[&str]) -> Command {
-        let bin = std::env::var("PAIR_BIN").unwrap_or(env!("CARGO_BIN_EXE_pair").into());
-        let mut c = Command::new(bin);
+        let mut c = Command::new(tested());
         c.args(args)
             .env_clear()
             .env("HOME", &self.home)
@@ -123,6 +122,10 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.home);
     }
+}
+
+fn tested() -> String {
+    std::env::var("PAIR_BIN").unwrap_or(env!("CARGO_BIN_EXE_pair").into())
 }
 
 fn started(out: &str) -> String {
@@ -181,6 +184,12 @@ fn messages_go_both_ways() {
     assert_eq!(w.ok(CLAUDE, &["listen", "--pair", &id]), "[pair] ended\n");
     // The log is still there after the end, by ID, from anywhere.
     assert!(w.ok(PLAIN, &["log", "--pair", &id, "1"]).contains("look at a.rs"));
+    assert!(w.ok(CODEX, &["log", "--pair", &id, "1"]).contains("look at a.rs"));
+    // An agent that was not in it does not, not even one now in the same pane.
+    let refused = format!("this session was not in pair {id}. The user can read it in a terminal: pair log --pair {id}");
+    w.fails(GROK, &["log", "--pair", &id], &refused);
+    let later = &[("CLAUDE_CODE_SESSION_ID", "claude-2"), ("REX_BLOCK", "block:a")];
+    w.fails(later, &["log", "--pair", &id], &refused);
     w.fails(CODEX, &["join", &id], "that pair has ended");
 }
 
@@ -481,4 +490,322 @@ fn help() {
     assert_eq!((bare.code, bad.code), (0, 2));
     assert!(bare.out.starts_with("pair: let two coding agents"));
     assert_eq!(bare.out, bad.out);
+}
+
+#[test]
+fn only_a_message_file_can_be_sent() {
+    let w = World::new();
+    w.pair(CLAUDE, CODEX);
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(!here.starts_with("/tmp") && !here.starts_with("/private/tmp"), "run the tests from a checkout outside /tmp");
+    let refused = |path: &str| {
+        w.fails(CLAUDE, &["say", "--file", path], &format!("--file only sends a message you wrote to a temporary folder such as /tmp, and {path} is not one. If your partner should read that file, send its path"));
+    };
+    refused(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+    refused("/tmp");
+    std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), w.home.join("link")).unwrap();
+    refused("link");
+    fs::write(w.home.join("one"), "x").unwrap();
+    fs::hard_link(w.home.join("one"), w.home.join("two")).unwrap();
+    refused("two");
+    // The variable does not decide what is temporary.
+    let o = w.command(CLAUDE, &["say", "--file", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")])
+        .env("TMPDIR", "/").output().unwrap();
+    assert!(!o.status.success());
+    fs::write(w.home.join("long"), "x".repeat(300_000)).unwrap();
+    w.fails(CLAUDE, &["say", "--file", "long"], "long is too long for a message. Send its path instead");
+}
+
+impl World {
+    /// A computer with these agents, where `pair` is the one being tested.
+    fn with_agents(programs: &[&str]) -> World {
+        let w = World::new();
+        fs::remove_file(w.home.join("bin/codex")).unwrap();
+        for p in programs {
+            w.script(p, "");
+        }
+        std::os::unix::fs::symlink(tested(), w.home.join("bin/pair")).unwrap();
+        w
+    }
+
+    fn setup(&self, args: &[&str]) -> Out {
+        let mut all = vec!["setup"];
+        all.extend(args);
+        let bin = self.home.join("bin");
+        let o = self.command(PLAIN, &all).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        Out { code: o.status.code().unwrap(), out: text(o.stdout), err: text(o.stderr) }
+    }
+
+    fn put(&self, file: &str, text: &str) {
+        let path = self.home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Every file below the home folder, apart from the stand-ins.
+    fn files(&self) -> Vec<(String, String)> {
+        fn walk(dir: &Path, all: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() && !p.is_symlink() { walk(&p, all) } else { all.push(p) }
+            }
+        }
+        let mut all = vec![];
+        walk(&self.home, &mut all);
+        let mut all: Vec<_> = all.iter()
+            .map(|p| (p.strip_prefix(&self.home).unwrap().display().to_string(), fs::read_to_string(p).unwrap_or_default()))
+            .filter(|(p, _)| !p.starts_with("bin/") && !p.ends_with("pair/lock"))
+            .collect();
+        all.sort();
+        all
+    }
+}
+
+const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+
+#[test]
+fn setup_shows_then_adds_then_takes_back() {
+    let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+    let claude = "{\n    \"model\": \"x\",\n    \"permissions\": {\n        \"deny\": [\n            \"Read(.env)\"\n        ],\n        \"allow\": [\n            \"Bash(ls *)\"\n        ]\n    },\n    \"a\": 1.50\n}";
+    let grok = "# mine\n[ui]\ntheme = \"dark\" # nice\n\n[permission]\nallow = [\n  \"Bash(git *)\", # keep\n] # this\n\n[models]\nx = 1\n";
+    w.put(CLAUDE_SETTINGS, claude);
+    w.put(".grok/config.toml", grok);
+    fs::set_permissions(w.home.join(CLAUDE_SETTINGS), fs::Permissions::from_mode(0o640)).unwrap();
+    let before = w.files();
+
+    let plan = w.setup(&["--dry-run"]);
+    assert_eq!(plan.code, 0, "{plan:?}");
+    for line in ["~/.claude/settings.json, in permissions.allow", "without asking: start, join, say, listen, log, status, end, agents\n",
+        "Bash(pair COMMAND *)", "command(pair COMMAND)", "prefix_rule(pattern=[\"pair\", \"COMMAND\"], decision=\"allow\")", "~/.agents/skills/pair/SKILL.md", "Nothing has been changed yet."] {
+        assert!(plan.out.contains(line), "{line}: {}", plan.out);
+    }
+    assert_eq!(w.files(), before);
+
+    let done = w.setup(&[]);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.out.contains("need a restart") && done.out.contains("Pair with Codex and have it review"));
+    let new = w.read(CLAUDE_SETTINGS);
+    assert!(new.contains("            \"Bash(ls *)\",\n            \"Bash(pair start *)\",\n"), "{new}");
+    assert!(new.contains("\"a\": 1.50") && new.find("\"model\"") < new.find("\"permissions\"") && new.ends_with('}'));
+    assert_eq!(mode(&w.home.join(CLAUDE_SETTINGS)), 0o640);
+    assert_eq!(w.read(".claude/settings.json.before-pair"), claude);
+    let new = w.read(".grok/config.toml");
+    assert!(new.contains("# mine") && new.contains("# nice") && new.contains("\"Bash(git *)\", # keep\n  \"Bash(pair start *)\",\n") && new.contains("] # this") && new.contains("Bash(git *)") && new.contains("\"Bash(pair log *)\""), "{new}");
+    assert!(w.read(AGY_SETTINGS).contains("command(pair start)"));
+    assert_eq!(w.read(".codex/rules/pair.rules").matches("prefix_rule").count(), 8);
+    let skill = w.read(".agents/skills/pair/SKILL.md");
+    assert!(skill.starts_with("---\nname: pair\n") && skill.contains("---\n\n<!-- Installed by `pair setup`"), "{skill}");
+    for (file, text) in w.files() {
+        if !file.contains("skills/") && !file.contains("state/") {
+            assert!(!text.contains("pair more") && !text.contains("\"more\"") && !text.contains("pair setup *"), "{file}");
+        }
+    }
+
+    let after = w.files();
+    assert!(w.setup(&[]).out.ends_with("Everything is in place.\n"));
+    assert_eq!(w.files(), after);
+
+    // Undo takes back its own, not what was there or came later.
+    w.put(CLAUDE_SETTINGS, &w.read(CLAUDE_SETTINGS).replace("Bash(ls *)", "Bash(cat *)"));
+    assert_eq!(w.setup(&["--undo", "--dry-run"]).code, 0);
+    assert!(w.read(CLAUDE_SETTINGS).contains("pair start"));
+    assert_eq!(w.setup(&["--undo"]).code, 0);
+    let left = w.read(CLAUDE_SETTINGS);
+    assert!(left.contains("Bash(cat *)") && !left.contains("pair"), "{left}");
+    assert_eq!(w.read(".grok/config.toml"), grok);
+    assert_eq!(w.read(".claude/settings.json.before-pair"), claude);
+    for gone in [".codex/rules/pair.rules", ".agents/skills/pair", ".claude/skills/pair", ".local/state/pair/setup.json"] {
+        assert!(!w.home.join(gone).exists(), "{gone}");
+    }
+    assert!(w.setup(&["--undo"]).out.contains("has not added anything"));
+}
+
+#[test]
+fn setup_leaves_alone_what_is_not_its_own() {
+    let w = World::with_agents(&["claude", "codex", "grok"]);
+    w.put(CLAUDE_SETTINGS, "{ // a comment\n}");
+    w.put(".grok/config.toml", "permission = 3\n");
+    w.put("checkout/SKILL.md", "mine");
+    fs::create_dir_all(w.home.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(w.home.join("checkout"), w.home.join(".claude/skills/pair")).unwrap();
+    w.put(".agents/skills/pair/SKILL.md", "somebody's");
+    w.put(".codex/rules/pair.rules", "# somebody's");
+    let before = w.files();
+    let o = w.setup(&[]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.out.matches("LEFT ALONE").count(), 5, "{}", o.out);
+    assert!(o.out.contains("it is not plain JSON. To do it by hand, add to permissions.allow") && o.out.contains("Bash(pair say *)"));
+    assert!(o.out.contains("apart from what was left alone"));
+    assert_eq!(w.files(), before);
+}
+
+#[test]
+fn setup_keeps_a_rule_that_was_there_and_a_skill_that_was_edited() {
+    let w = World::with_agents(&["claude"]);
+    w.put(CLAUDE_SETTINGS, "{\"permissions\":{\"allow\":[\"Bash(pair say *)\"],\"ask\":[\"Bash(pair start *)\"],\"deny\":[\"Bash(pairs *)\"]}}");
+    let o = w.setup(&[]);
+    assert!(o.out.contains("note: you also have Bash(pair start *) in permissions.ask") && !o.out.contains("pairs"), "{}", o.out);
+    let skill = ".claude/skills/pair/SKILL.md";
+    w.put(skill, &(w.read(skill) + "my note"));
+    assert!(w.setup(&[]).out.contains("was changed since"));
+    assert!(w.setup(&["--undo"]).out.contains("it was changed since"));
+    assert!(w.read(skill).ends_with("my note"));
+    let left = w.read(CLAUDE_SETTINGS);
+    assert!(left.contains("Bash(pair say *)") && !left.contains("pair join"), "{left}");
+}
+
+#[test]
+fn setup_writes_through_a_link_and_respects_moved_settings() {
+    let w = World::with_agents(&["claude"]);
+    w.put("dotfiles/claude.json", "{}\n");
+    fs::create_dir_all(w.home.join("moved")).unwrap();
+    std::os::unix::fs::symlink(w.home.join("dotfiles/claude.json"), w.home.join("moved/settings.json")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", w.home.join("bin").display());
+    let o = w.command(PLAIN, &["setup"]).env("PATH", path).env("CLAUDE_CONFIG_DIR", w.home.join("moved")).output().unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("~/moved/settings.json -> ") && out.contains("dotfiles/claude.json"), "{out}");
+    assert!(w.home.join("moved/settings.json").is_symlink());
+    assert!(w.read("dotfiles/claude.json").contains("Bash(pair say *)"));
+    assert!(w.home.join("moved/skills/pair/SKILL.md").exists() && !w.home.join(".claude").exists());
+}
+
+#[test]
+fn setup_never_allows_another_program_called_pair() {
+    let w = World::with_agents(&["claude"]);
+    fs::remove_file(w.home.join("bin/pair")).unwrap();
+    let before = w.files();
+    assert!(w.setup(&[]).err.contains("is not a folder on your PATH"));
+    w.script("pair", "");
+    let o = w.setup(&[]);
+    assert!(o.code == 1 && o.err.contains("`pair` is another program here"), "{o:?}");
+    assert_eq!(w.files(), before);
+    let none = World::with_agents(&[]);
+    assert!(none.setup(&[]).err.contains("found no agent"));
+    assert!(none.setup(&["nope"]).err.contains("no agent `nope`"));
+    assert!(none.setup(&["--yes"]).err.contains("unknown option --yes"));
+}
+
+#[test]
+fn setup_refuses_settings_it_would_damage() {
+    let w = World::with_agents(&["claude"]);
+    for (text, why) in [
+        ("{\"permissions\":{\"deny\":[\"Bash(pair *)\"]},\"permissions\":{}}", "the same key twice"),
+        ("{\"a\":[{\"b\":1,\"b\":2}]}", "the same key twice"),
+        ("{\"permissions\":null}", "not where it should be"),
+        ("{\"permissions\":{\"allow\":[10]}}", "not a list of rules"),
+        ("[]", "not where it should be"),
+    ] {
+        w.put(CLAUDE_SETTINGS, text);
+        let o = w.setup(&[]);
+        assert!(o.code == 0 && o.out.contains(why), "{text}: {o:?}");
+        assert_eq!(w.read(CLAUDE_SETTINGS), text);
+    }
+}
+
+#[test]
+fn setup_overwrites_no_file_next_to_the_settings() {
+    let w = World::with_agents(&["claude"]);
+    w.put(CLAUDE_SETTINGS, "{}");
+    w.put(".claude/settings.json.before-pair", "mine");
+    w.put(".claude/settings.json.pair-new", "mine too");
+    assert_eq!(w.setup(&[]).code, 0);
+    assert_eq!(w.read(".claude/settings.json.before-pair"), "mine");
+    assert_eq!(w.read(".claude/settings.json.pair-new"), "mine too");
+    assert_eq!(w.read(".claude/settings.json.before-pair-2"), "{}");
+    assert!(!w.home.join(".claude/settings.json.pair-new-2").exists());
+}
+
+#[test]
+fn undo_goes_where_setup_wrote() {
+    let w = World::with_agents(&["claude"]);
+    let link = w.home.join(CLAUDE_SETTINGS);
+    let theirs = "{\"permissions\":{\"allow\":[\"Bash(pair start *)\"]}}";
+    w.put("a.json", "{}");
+    w.put("b.json", theirs);
+    fs::create_dir_all(w.home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(w.home.join("a.json"), &link).unwrap();
+    assert_eq!(w.setup(&[]).code, 0);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(w.home.join("b.json"), &link).unwrap();
+    // The skill folder is now a link to somebody's copy.
+    fs::rename(w.home.join(".claude/skills/pair"), w.home.join("copy")).unwrap();
+    std::os::unix::fs::symlink(w.home.join("copy"), w.home.join(".claude/skills/pair")).unwrap();
+
+    assert!(w.setup(&["--undo", "claude"]).err.contains("cannot do that for one agent"));
+    assert!(w.read("a.json").contains("pair"));
+    assert!(w.setup(&["--undo"]).out.contains("a link now leads somewhere else"));
+    assert_eq!(w.read("b.json"), theirs);
+    assert!(!w.read("a.json").contains("pair"));
+    assert!(w.home.join("copy/SKILL.md").exists());
+}
+
+#[test]
+fn setups_at_the_same_time_remember_everything() {
+    for _ in 0..5 {
+        let w = World::with_agents(&["claude", "codex", "grok", "agy"]);
+        std::thread::scope(|s| {
+            for agent in ["claude", "codex", "grok", "antigravity"] {
+                let w = &w;
+                s.spawn(move || assert_eq!(w.setup(&[agent]).code, 0));
+            }
+        });
+        assert!(w.setup(&[]).out.contains("Everything is in place."));
+        w.setup(&["--undo"]);
+        for (file, text) in w.files() {
+            assert!(!text.contains("pair say") && !text.contains("pair\", \"say"), "{file}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_setup_claims_nothing() {
+    let w = World::with_agents(&["claude"]);
+    w.put(CLAUDE_SETTINGS, "{}");
+    w.put(".claude/skills/pair/SKILL.md", "mine");
+    let dir = w.home.join(".claude");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(w.setup(&[]).code, 1);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!w.home.join(".local/state/pair/setup.json").exists());
+    assert_eq!(w.read(CLAUDE_SETTINGS), "{}");
+}
+
+#[test]
+fn undo_keeps_toml_valid_after_the_user_edited_it() {
+    let w = World::with_agents(&["grok"]);
+    let file = ".grok/config.toml";
+    w.put(file, "[permission]\nallow = [\"Bash(ls *)\", # keep\n]\n");
+    assert_eq!(w.setup(&[]).code, 0);
+    w.put(file, &w.read(file).replace("\"Bash(pair agents *)\",\n]", "\"Bash(pair agents *)\", \"Bash(jq *)\"]"));
+    assert!(w.read(file).contains("jq"));
+    assert_eq!(w.setup(&["--undo"]).code, 0);
+    assert_eq!(w.read(file), "[permission]\nallow = [\"Bash(ls *)\", \"Bash(jq *)\" # keep\n]\n");
+}
+
+#[test]
+fn setup_knows_the_format_behind_a_link() {
+    let w = World::with_agents(&["grok"]);
+    w.put("dotfiles/grok", "# mine\n");
+    std::os::unix::fs::symlink(w.home.join("dotfiles"), w.home.join(".grok")).unwrap();
+    std::os::unix::fs::symlink("grok", w.home.join("dotfiles/config.toml")).unwrap();
+    assert!(w.setup(&["--dry-run"]).out.contains("~/.grok/config.toml -> ~/dotfiles/grok, in permission.allow"));
+    assert_eq!(w.setup(&[]).code, 0);
+    assert!(w.read("dotfiles/grok").contains("[permission]\nallow = [\n  \"Bash(pair start *)\","));
+    assert_eq!(w.setup(&["--undo"]).code, 0);
+    assert!(w.read("dotfiles/grok").starts_with("# mine") && !w.read("dotfiles/grok").contains("pair"));
+}
+
+#[test]
+fn the_record_overwrites_no_other_file() {
+    let w = World::with_agents(&["claude"]);
+    w.put("precious", "mine");
+    fs::create_dir_all(w.home.join(".local/state/pair")).unwrap();
+    for name in ["setup.new", "setup.json.new"] {
+        std::os::unix::fs::symlink(w.home.join("precious"), w.home.join(".local/state/pair").join(name)).unwrap();
+    }
+    assert_eq!(w.setup(&[]).code, 0);
+    assert_eq!(w.read("precious"), "mine");
+    assert!(w.setup(&["--undo"]).out.contains("Done."));
 }

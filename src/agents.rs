@@ -28,6 +28,21 @@ pub struct Agent {
     listen: Option<String>,
     #[serde(default)]
     shared_shell: bool,
+    pub setup: Option<Setup>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    pub home: String,
+    pub home_env: Option<String>,
+    pub skills: String,
+    pub rules: String,
+    pub at: Option<String>,
+    pub rule: String,
+    pub head: Option<String>,
+    #[serde(default)]
+    pub restart: bool,
 }
 
 #[derive(Deserialize)]
@@ -40,7 +55,7 @@ struct File {
 const LISTEN: &str = "Run `{command}`, in the background if you can. It ends when {partner} writes, \
                       and prints the message. Run it again for the next one.";
 
-fn fill(template: &str, values: &[(&str, &str)]) -> String {
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     // One pass, so a value that itself contains "{message}" is left alone.
     let (mut out, mut rest) = (String::new(), template);
     while let Some(open) = rest.find('{') {
@@ -73,6 +88,7 @@ impl Agent {
             push: vec![],
             listen: None,
             shared_shell: false,
+            setup: None,
         }
     }
 
@@ -105,6 +121,13 @@ impl Agent {
 
     fn program(&self) -> &str {
         self.program.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Whether it is on this computer.
+    pub fn installed(&self) -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        self.session_env.as_deref().and_then(env).is_some()
+            || std::env::split_paths(&path).any(|dir| dir.join(self.program()).is_file())
     }
 }
 

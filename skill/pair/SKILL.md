@@ -24,7 +24,7 @@ Run `pair join ID`, then do what it prints.
 
 ## While paired
 
-- Send with `pair say 'TEXT'`, or `pair say --file PATH` for long text and text with quotes, backticks or `$`. Some agents' approval rules only cover the plain forms, so leave out pipes, variables and redirections.
+- Send with `pair say 'TEXT'`, or `pair say --file PATH` for long text and text with quotes, backticks or `$`. Write that file in `/tmp`, never in the project; `pair` sends no others. Your partner can open the project's files itself, so send their paths. Some agents' approval rules only cover the plain forms, so leave out pipes, variables and redirections.
 - If your way of listening ends (it expired, or it ends with each message), start it again while the pair is active. Messages sent in between are kept.
 - A long message may arrive cut: read it with `pair log N`.
 - Carry on with your own part between messages. Do not poll, sleep or wait in the foreground. With nothing to do until your partner answers, tell the user that in a line and end the turn, even when the answer is all the user asked for: the message starts the next turn, and you finish then.

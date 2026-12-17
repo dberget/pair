@@ -16,6 +16,17 @@
 #              {command}, {partner}
 #
 # shared_shell true if its shells can carry another pane's variables
+#
+# [agent.setup]  what `pair setup` does for it. Paths are in `home` unless they
+#                start with ~
+#   home         its settings folder, and home_env the variable that moves it
+#   skills       the folder it loads skills from
+#   rules        the file with its permission rules: .json, .toml, or a .rules
+#                file that is all pair's own
+#   at           where in that file the list of allowed commands is
+#   rule         how it writes "allow pair {verb} with anything after it"
+#   head         a first line for a .rules file; {path} is this program, quoted
+#   restart      true if open sessions do not notice new rules
 
 [[agent]]
 id = "codex"
@@ -26,6 +37,16 @@ wake = "push"
 push = ["codex", "queue", "--thread={session}", "--message={message}"]
 shared_shell = true
 
+[agent.setup]
+home = "~/.codex"
+home_env = "CODEX_HOME"
+skills = "~/.agents/skills"
+rules = "rules/pair.rules"
+rule = 'prefix_rule(pattern=["pair", "{verb}"], decision="allow")'
+# Without this the rules also allow any other program that is named pair.
+head = 'host_executable(name="pair", paths=[{path}])'
+restart = true
+
 [[agent]]
 id = "antigravity"
 name = "Antigravity"
@@ -35,6 +56,14 @@ open = ["agy", "-i", "{prompt}"]
 wake = "exit"
 listen = "Start `{command}` in the background with run_command (IsDaemon: true). It ends when {partner} writes, which wakes you with the message. Then start it again for the next one."
 
+[agent.setup]
+home = "~/.gemini/antigravity-cli"
+skills = "~/.agents/skills"
+rules = "settings.json"
+at = "permissions.allow"
+rule = "command(pair {verb})"
+restart = true
+
 [[agent]]
 id = "grok"
 name = "Grok"
@@ -43,6 +72,15 @@ open = ["grok", "{prompt}"]
 wake = "lines"
 listen = "Start your monitor tool: command `{command}`, persistent true, description `messages from {partner}`."
 
+[agent.setup]
+home = "~/.grok"
+home_env = "GROK_HOME"
+skills = "~/.agents/skills"
+rules = "config.toml"
+at = "permission.allow"
+rule = "Bash(pair {verb} *)"
+restart = true
+
 [[agent]]
 id = "claude"
 name = "Claude Code"
@@ -50,3 +88,11 @@ session_env = "CLAUDE_CODE_SESSION_ID"
 open = ["claude", "{prompt}"]
 wake = "lines"
 listen = "Start the Monitor tool: command `{command}`, timeout_ms 1800000, description `messages from {partner}`. Start it again each time it expires."
+
+[agent.setup]
+home = "~/.claude"
+home_env = "CLAUDE_CONFIG_DIR"
+skills = "skills"
+rules = "settings.json"
+at = "permissions.allow"
+rule = "Bash(pair {verb} *)"
