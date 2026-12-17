@@ -484,6 +484,55 @@ fn nothing_is_lost_when_many_arrive_at_once() {
 }
 
 #[test]
+fn long_messages_both_ways_at_once_stay_whole() {
+    let w = World::new();
+    let id = w.pair(CLAUDE, GROK);
+    // Well past what one write is sure to put down in a piece.
+    let text = |who: &str, i: usize| format!("{who}-{i}:{}", format!("{who}{i} ").repeat(8000));
+    thread::scope(|s| {
+        for i in 0..10 {
+            for (who, env) in [("c", CLAUDE), ("g", GROK)] {
+                let w = &w;
+                s.spawn(move || {
+                    let file = w.home.join(format!("{who}-{i}.txt"));
+                    fs::write(&file, text(who, i)).unwrap();
+                    w.ok(env, &["say", "--file", file.to_str().unwrap()]);
+                });
+            }
+        }
+    });
+    let log = w.ok(PLAIN, &["log", "--pair", &id]);
+    for i in 0..10 {
+        for who in ["c", "g"] {
+            assert_eq!(log.matches(text(who, i).trim()).count(), 1, "{who}-{i}");
+        }
+    }
+    let files: Vec<_> = fs::read_dir(w.state().join(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!files.iter().any(|f| f.to_string_lossy().starts_with("inbox")), "{files:?}");
+    w.ok(CLAUDE, &["end"]);
+    let heard = w.ok(CLAUDE, &["listen", &id]);
+    assert_eq!(heard.lines().filter(|l| l.starts_with("[pair: from Grok,")).count(), 10, "{heard}");
+    assert!(!heard.contains("[pair: from Claude Code"));
+}
+
+#[test]
+fn a_pair_from_an_older_layout_is_refused_not_lost() {
+    let w = World::new();
+    let id = started(&w.ok(CLAUDE, &["start", "Fix", "it"]));
+    let meta = w.state().join(&id).join("meta.json");
+    let old = fs::read_to_string(&meta).unwrap().replace("\"format\": 1", "\"format\": 0");
+    fs::write(&meta, old).unwrap();
+    let refused = format!(
+        "pair {id} was started by an older version of pair, and this one cannot carry its messages. \
+         Run `pair end`, then start a new pair"
+    );
+    w.fails(GROK, &["join", &id], &refused);
+    w.fails(CLAUDE, &["listen"], &refused);
+    w.ok(CLAUDE, &["end"]);
+    w.pair(CLAUDE, GROK);
+}
+
+#[test]
 fn help() {
     let w = World::new();
     let (bare, bad) = (w.run(PLAIN, &[]), w.run(PLAIN, &["nope"]));
