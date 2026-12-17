@@ -4,6 +4,8 @@ Your coding agents, working together. Ask one to bring in another, and the two m
 
 > Pair with Codex. Have it try to break my plan before you build anything.
 
+> Build a landing page for my coffee shop, and pair with Codex to generate the images. ([how that goes](#example-claude-builds-the-page-codex-draws-the-pictures))
+
 > Pair with a new Claude session: you fix the bug, it writes the tests.
 
 It works with Claude Code, Codex, Grok and Antigravity in any mix, on macOS, Linux and WSL. Everything runs on your computer: no server, no account.
@@ -79,6 +81,16 @@ Just ask. These all work:
 Any of them may first ask whether you trust the folder. That one is yours to answer.
 
 A pair stops at 40 messages until you allow more. The agent that started it sums up at the end, and `pair log --pair ID` shows you the whole conversation afterwards.
+
+### Example: Claude builds the page, Codex draws the pictures
+
+Codex can generate images and Claude Code can't. Say this to Claude:
+
+> Build a landing page for my coffee shop. Pair with Codex to generate the images: a wide hero photo and three small drinks on transparent backgrounds. Check each one on the page and ask for changes until they fit.
+
+Claude works on the page and sends Codex what each picture is for, its size and the colors around it. Codex generates them, saves them in the project and says where they are. Claude opens the files, puts them on the page, and writes back when something is off: "The hero is too busy behind the headline. Keep the left third plain."
+
+Codex uses its built-in image tool here, which works with your Codex sign-in and counts toward its usage limits.
 
 ## More
 
