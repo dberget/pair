@@ -1,0 +1,223 @@
+//! What a pair keeps on disk, in `~/.local/state/pair/<id>/`:
+//!
+//! - `meta.json`  who is in it and the message count; change it only in `update`
+//! - `log.jsonl`  the conversation
+//! - `inbox`      lines for Claude Code; `cursor` is how many bytes it has read
+//! - `heartbeat`  touched while `pair listen` runs
+
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Meta {
+    pub id: String,
+    pub created: f64,
+    pub cwd: String,
+    pub task: String,
+    pub claude_session: Option<String>,
+    pub claude_block: Option<String>,
+    pub codex_thread: Option<String>,
+    pub codex_block: Option<String>,
+    pub sent: i64,
+    pub limit: i64,
+    pub ended: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Event { event: String },
+    Message { n: i64, t: String, from: String, text: String },
+}
+
+pub struct Pair {
+    pub id: String,
+    pub dir: PathBuf,
+}
+
+fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T> {
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse<'a, T: Deserialize<'a>>(path: &Path, data: &'a [u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn root() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(Path::new(&home).join(".local/state/pair"))
+}
+
+/// An exclusive lock, held until the returned file is dropped.
+fn lock(path: &Path) -> Result<File> {
+    let f = at(path, File::create(path))?;
+    at(path, f.lock())?;
+    Ok(f)
+}
+
+/// Held for the life of the process: one start or join at a time.
+pub fn registry_lock() -> Result<File> {
+    let root = root()?;
+    at(&root, fs::create_dir_all(&root))?;
+    at(&root, fs::set_permissions(&root, Permissions::from_mode(0o700)))?;
+    lock(&root.join("lock"))
+}
+
+pub fn all() -> Result<Vec<Meta>> {
+    let root = root()?;
+    let entries = match fs::read_dir(&root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        r => at(&root, r)?,
+    };
+    let mut metas = vec![];
+    for e in entries {
+        let path = at(&root, e)?.path().join("meta.json");
+        if path.is_file() {
+            metas.push(parse(&path, &at(&path, fs::read(&path))?)?);
+        }
+    }
+    Ok(metas)
+}
+
+pub fn new_id() -> Result<String> {
+    let mut b = [0u8; 3];
+    let path = Path::new("/dev/urandom");
+    at(path, File::open(path).and_then(|mut f| f.read_exact(&mut b)))?;
+    Ok(b.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+/// Local wall-clock time, HH:MM:SS.
+pub fn clock() -> String {
+    let secs = now() as libc::time_t;
+    // SAFETY: both pointers are to live locals, and all-zero is a valid `tm`.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        tm
+    };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+impl Pair {
+    pub fn open(id: &str) -> Result<Pair> {
+        // Also keeps an ID from naming a path outside the state folder.
+        if id.is_empty() || !id.chars().all(char::is_alphanumeric) {
+            return Err("bad pair id".into());
+        }
+        let dir = root()?.join(id);
+        if !dir.join("meta.json").exists() {
+            return Err(format!("no pair {id}"));
+        }
+        Ok(Pair { id: id.into(), dir })
+    }
+
+    /// Call with the registry lock held, which also makes the root folder.
+    pub fn create(meta: Meta) -> Result<Pair> {
+        let p = Pair { dir: root()?.join(&meta.id), id: meta.id.clone() };
+        at(&p.dir, DirBuilder::new().mode(0o700).create(&p.dir))?;
+        p.write_meta(&meta)?;
+        Ok(p)
+    }
+
+    pub fn meta(&self) -> Result<Meta> {
+        let path = self.dir.join("meta.json");
+        parse(&path, &at(&path, fs::read(&path))?)
+    }
+
+    fn write_meta(&self, m: &Meta) -> Result {
+        let (tmp, path) = (self.dir.join("meta.tmp"), self.dir.join("meta.json"));
+        let json = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+        at(&tmp, fs::write(&tmp, json))?;
+        at(&path, fs::rename(&tmp, &path))
+    }
+
+    /// Change the meta under the pair's lock. Nothing is saved if `f` fails.
+    pub fn update<T>(&self, f: impl FnOnce(&mut Meta) -> Result<T>) -> Result<T> {
+        let _lock = lock(&self.dir.join("lock"))?;
+        let mut m = self.meta()?;
+        let out = f(&mut m)?;
+        self.write_meta(&m)?;
+        Ok(out)
+    }
+
+    pub fn append(&self, file: &str, entry: &Entry) -> Result {
+        let path = self.dir.join(file);
+        let mut line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+        line.push('\n');
+        let f = OpenOptions::new().append(true).create(true).open(&path);
+        at(&path, f.and_then(|mut f| f.write_all(line.as_bytes())))
+    }
+
+    pub fn messages(&self) -> Result<Vec<Entry>> {
+        let path = self.dir.join("log.jsonl");
+        let data = read_or_empty(&path)?;
+        lines(&path, &data)
+    }
+
+    /// New inbox entries, and the position to `mark_read` once they are shown.
+    /// A line still being written is left for next time.
+    pub fn unread(&self) -> Result<(Vec<Entry>, Option<usize>)> {
+        let (inbox, cursor) = (self.dir.join("inbox"), self.dir.join("cursor"));
+        let pos = match read_or_empty(&cursor)? {
+            c if c.is_empty() => 0,
+            c => String::from_utf8_lossy(&c)
+                .trim()
+                .parse()
+                .map_err(|e| format!("{}: {e}", cursor.display()))?,
+        };
+        let data = read_or_empty(&inbox)?;
+        let new = data.get(pos..).unwrap_or_default();
+        match new.iter().rposition(|b| *b == b'\n') {
+            Some(last) => Ok((lines(&inbox, &new[..=last])?, Some(pos + last + 1))),
+            None => Ok((vec![], None)),
+        }
+    }
+
+    pub fn mark_read(&self, pos: usize) -> Result {
+        let path = self.dir.join("cursor");
+        at(&path, fs::write(&path, pos.to_string()))
+    }
+
+    pub fn listen_lock(&self) -> Result<File> {
+        let path = self.dir.join("listen.lock");
+        let f = at(&path, File::create(&path))?;
+        match f.try_lock() {
+            Ok(()) => Ok(f),
+            Err(TryLockError::WouldBlock) => Err("already listening to this pair".into()),
+            Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn beat(&self) -> Result {
+        let path = self.dir.join("heartbeat");
+        at(&path, File::create(&path).and_then(|f| f.set_modified(SystemTime::now())))
+    }
+
+    pub fn listening(&self) -> bool {
+        fs::metadata(self.dir.join("heartbeat"))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(5))
+    }
+}
+
+fn read_or_empty(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+        r => at(path, r),
+    }
+}
+
+fn lines(path: &Path, data: &[u8]) -> Result<Vec<Entry>> {
+    data.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| parse(path, l)).collect()
+}

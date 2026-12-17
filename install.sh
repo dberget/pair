@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build pair and install it as a standalone executable, then link the skill.
+# Usage: ./install.sh [FOLDER]   (default ~/bin)
+set -eu
+cd "$(dirname "$0")"
+dest=${1:-$HOME/bin}
+
+cargo build --release --locked
+mkdir -p "$dest"
+# Copy beside the old one, then rename: a `pair listen` that is running keeps
+# its own copy, and an old symlink is replaced rather than written through.
+cp target/release/pair "$dest/.pair.new"
+mv -f "$dest/.pair.new" "$dest/pair"
+
+for skills in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+  mkdir -p "$skills"
+  [ -e "$skills/pair" ] || ln -s "$PWD/skill/pair" "$skills/pair"
+done
+
+echo "Installed $("$dest/pair" --version) in $dest"
