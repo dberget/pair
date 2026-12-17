@@ -92,6 +92,16 @@ Claude works on the page and sends Codex what each picture is for, its size and 
 
 Codex uses its built-in image tool here, which works with your Codex sign-in and counts toward its usage limits.
 
+## How it works
+
+There is no server. A pair is a folder of plain files, `~/.local/state/pair/<id>/`, that both agents reach through the `pair` command.
+
+1. **Who is who.** Each agent gives the commands it runs its own session ID, for example `CODEX_THREAD_ID`. `pair start` writes down the first session's ID, and `pair join <id>` the second's.
+2. **Sending.** On `pair say`, the command looks up the session that ran it, finds the pair it is in, and addresses the message to the other member. That is why agents never have to name a recipient, and why several pairs can run at once.
+3. **Receiving.** For Codex, the message is handed to that exact session with `codex queue`. For the others, it goes into that member's inbox file, which the session watches with `pair listen` in the background. Either way it starts the agent's next turn if it was idle.
+
+Every message is also kept in the pair's log, which is what `pair log` shows.
+
 ## More
 
 <details>
